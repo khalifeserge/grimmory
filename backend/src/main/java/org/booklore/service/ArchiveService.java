@@ -3,7 +3,9 @@ package org.booklore.service;
 import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry;
 import org.apache.commons.compress.archivers.sevenz.SevenZFile;
 import org.apache.commons.compress.archivers.zip.ZipFile;
+import com.github.junrar.Archive;
 import com.github.junrar.exception.RarException;
+import com.github.junrar.rarfile.FileHeader;
 import lombok.extern.slf4j.Slf4j;
 import org.booklore.exception.ApiError;
 import org.booklore.util.ArchiveUtils;
@@ -18,8 +20,14 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BiConsumer;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -107,7 +115,7 @@ public class ArchiveService {
     }
 
     private long transferZipEntryTo(Path path, String entryName, OutputStream outputStream) throws IOException {
-        try (ZipFile zipFile = new ZipFile(path.toFile())) {
+        try (ZipFile zipFile = ZipFile.builder().setPath(path).get()) {
             var entry = zipFile.getEntry(entryName);
 
             if (entry == null || entry.isDirectory()) {
@@ -199,18 +207,212 @@ public class ArchiveService {
         if (maxBytes < 0) {
             throw ApiError.INVALID_INPUT.createException("maxBytes must be non-negative");
         }
-        var bounded = new BoundedOutputStream(maxBytes);
-        try {
-            transferEntryTo(path, entryName, bounded);
-        } catch (BoundedOutputStream.LimitReachedException _) {
-            // expected, we only needed the prefix
-        } catch (IOException e) {
-            if (!(e.getCause() instanceof BoundedOutputStream.LimitReachedException)) {
-                throw e;
-            }
-            // expected, we only needed the prefix
+        final byte[][] result = new byte[1][];
+        forEachEntryPrefix(path, List.of(entryName), maxBytes, (_, bytes) -> result[0] = bytes);
+        if (result[0] == null) {
+            throw new IOException("Failed to extract from archive: Entry not found in archive");
         }
-        return bounded.toByteArray();
+        return result[0];
+    }
+
+    /**
+     * Reads at most {@code maxBytes} for each requested entry in {@code entryNames},
+     * opening the underlying archive once instead of once per entry.
+     * Missing or directory entries are skipped cleanly.
+     */
+    public void forEachEntryPrefix(
+            Path path,
+            Collection<String> entryNames,
+            int maxBytes,
+            BiConsumer<String, byte[]> consumer
+    ) throws IOException {
+        if (maxBytes < 0) {
+            throw ApiError.INVALID_INPUT.createException("maxBytes must be non-negative");
+        }
+        if (entryNames == null || entryNames.isEmpty()) {
+            return;
+        }
+        ReentrantLock lock = getFileLock(path);
+        lock.lock();
+        try {
+            switch (ArchiveUtils.detectArchiveType(path)) {
+                case ZIP -> forEachZipEntryPrefix(path, entryNames, maxBytes, consumer);
+                case RAR -> forEachRarEntryPrefix(path, entryNames, maxBytes, consumer);
+                case SEVEN_ZIP -> forEach7zEntryPrefix(path, entryNames, maxBytes, consumer);
+                case UNKNOWN -> throw new IOException("Unknown Archive Type");
+            }
+        } catch (IOException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IOException("Failed to extract from archive: " + e.getMessage(), e);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private void forEachZipEntryPrefix(
+            Path path,
+            Collection<String> entryNames,
+            int maxBytes,
+            BiConsumer<String, byte[]> consumer
+    ) throws IOException {
+        try (ZipFile zipFile = ZipFile.builder().setPath(path).get()) {
+            for (String entryName : entryNames) {
+                var entry = zipFile.getEntry(entryName);
+                if (entry == null || entry.isDirectory()) {
+                    continue;
+                }
+                try (InputStream is = zipFile.getInputStream(entry)) {
+                    consumer.accept(entryName, is.readNBytes(maxBytes));
+                }
+            }
+        }
+    }
+
+    private void forEachRarEntryPrefix(
+            Path path,
+            Collection<String> entryNames,
+            int maxBytes,
+            BiConsumer<String, byte[]> consumer
+    ) throws IOException {
+        try (var archive = new Archive(path.toFile())) {
+            List<FileHeader> allHeaders = archive.getFileHeaders();
+            boolean mainSolid = archive.getMainHeader() != null && archive.getMainHeader().isSolid();
+            boolean anyHeaderSolid = false;
+            Map<String, FileHeader> headersByName = new HashMap<>(allHeaders.size() * 2);
+            for (FileHeader fh : allHeaders) {
+                if (!fh.isDirectory()) {
+                    headersByName.putIfAbsent(fh.getFileName(), fh);
+                    if (fh.isSolid()) {
+                        anyHeaderSolid = true;
+                    }
+                }
+            }
+
+            if (mainSolid || anyHeaderSolid) {
+                // Solid RAR archives share an LZSS dictionary across entries, so each entry
+                // must be extracted sequentially in archive order without aborting mid-stream.
+                Set<String> targets = new HashSet<>(entryNames);
+                for (FileHeader fh : allHeaders) {
+                    if (fh.isDirectory()) {
+                        continue;
+                    }
+                    String name = fh.getFileName();
+                    boolean wanted = targets.remove(name);
+                    if (wanted) {
+                        var sink = new BoundedDiscardOutputStream(maxBytes);
+                        try {
+                            archive.extractFile(fh, sink);
+                        } catch (RarException rarEx) {
+                            throw new IOException(rarEx);
+                        }
+                        consumer.accept(name, sink.toByteArray());
+                        if (targets.isEmpty()) {
+                            break;
+                        }
+                    } else {
+                        try {
+                            archive.extractFile(fh, OutputStream.nullOutputStream());
+                        } catch (RarException rarEx) {
+                            throw new IOException(rarEx);
+                        }
+                    }
+                }
+                return;
+            }
+
+            for (String entryName : entryNames) {
+                FileHeader fh = headersByName.get(entryName);
+                if (fh == null) {
+                    continue;
+                }
+                var bounded = new BoundedOutputStream(maxBytes);
+                try {
+                    archive.extractFile(fh, bounded);
+                } catch (RarException e) {
+                    if (!isLimitReached(e)) {
+                        throw new IOException(e);
+                    }
+                }
+                consumer.accept(entryName, bounded.toByteArray());
+            }
+        } catch (RarException rarException) {
+            throw new IOException(rarException);
+        }
+    }
+
+    private void forEach7zEntryPrefix(
+            Path path,
+            Collection<String> entryNames,
+            int maxBytes,
+            BiConsumer<String, byte[]> consumer
+    ) throws IOException {
+        Set<String> remaining = new HashSet<>(entryNames);
+        try (var sevenZFile = new SevenZFile.Builder().setPath(path).get()) {
+            SevenZArchiveEntry entry;
+            while (!remaining.isEmpty() && (entry = sevenZFile.getNextEntry()) != null) {
+                if (entry.isDirectory() || !entry.hasStream()) {
+                    continue;
+                }
+                String name = entry.getName();
+                if (remaining.remove(name)) {
+                    byte[] buf = new byte[maxBytes];
+                    int total = 0;
+                    while (total < maxBytes) {
+                        int n = sevenZFile.read(buf, total, maxBytes - total);
+                        if (n < 0) {
+                            break;
+                        }
+                        total += n;
+                    }
+                    consumer.accept(name, total == maxBytes ? buf : Arrays.copyOf(buf, total));
+                }
+            }
+        }
+    }
+
+    private static boolean isLimitReached(Throwable t) {
+        while (t != null) {
+            if (t instanceof BoundedOutputStream.LimitReachedException) {
+                return true;
+            }
+            t = t.getCause();
+        }
+        return false;
+    }
+
+    /**
+     * OutputStream that retains only the leading {@code limit} bytes and discards the rest
+     * without throwing, preserving stream state for solid archives.
+     */
+    static final class BoundedDiscardOutputStream extends OutputStream {
+        private final byte[] buf;
+        private int count;
+
+        BoundedDiscardOutputStream(int limit) {
+            this.buf = new byte[limit];
+        }
+
+        @Override
+        public void write(int b) {
+            if (count < buf.length) {
+                buf[count++] = (byte) b;
+            }
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) {
+            int remaining = buf.length - count;
+            if (remaining > 0) {
+                int toCopy = Math.min(len, remaining);
+                System.arraycopy(b, off, buf, count, toCopy);
+                count += toCopy;
+            }
+        }
+
+        byte[] toByteArray() {
+            return Arrays.copyOf(buf, count);
+        }
     }
 
     /**
@@ -247,6 +449,11 @@ public class ArchiveService {
 
         static final class LimitReachedException extends IOException {
             LimitReachedException() { super("Bounded output limit reached"); }
+
+            @Override
+            public synchronized Throwable fillInStackTrace() {
+                return this;
+            }
         }
     }
 
