@@ -26,7 +26,8 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BiConsumer;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
@@ -38,11 +39,11 @@ import java.util.stream.StreamSupport;
 @Service
 public class ArchiveService {
     private static final int LOCK_STRIPE_COUNT = 256;
-    private final ReentrantLock[] lockStripes = IntStream.range(0, LOCK_STRIPE_COUNT)
-            .mapToObj(_ -> new ReentrantLock())
-            .toArray(ReentrantLock[]::new);
+    private final ReentrantReadWriteLock[] lockStripes = IntStream.range(0, LOCK_STRIPE_COUNT)
+            .mapToObj(_ -> new ReentrantReadWriteLock())
+            .toArray(ReentrantReadWriteLock[]::new);
 
-    private ReentrantLock getFileLock(Path path) {
+    private ReentrantReadWriteLock getFileLock(Path path) {
         int hash = path.toAbsolutePath().normalize().toString().hashCode();
         return lockStripes[Math.floorMod(hash, LOCK_STRIPE_COUNT)];
     }
@@ -89,9 +90,9 @@ public class ArchiveService {
     }
 
     public Stream<Entry> streamEntries(Path path) throws IOException {
-        ReentrantLock lock = getFileLock(path);
+        Lock lock = getFileLock(path).readLock();
+        lock.lock();
         try {
-            lock.lock();
 
             return switch(ArchiveUtils.detectArchiveType(path)) {
                 case ZIP -> streamEntriesFromZip(path);
@@ -168,9 +169,9 @@ public class ArchiveService {
     }
 
     public long transferEntryTo(Path path, String entryName, OutputStream outputStream) throws IOException {
-        ReentrantLock lock = getFileLock(path);
+        Lock lock = getFileLock(path).readLock();
+        lock.lock();
         try {
-            lock.lock();
 
             return switch(ArchiveUtils.detectArchiveType(path)) {
                 case ZIP -> transferZipEntryTo(path, entryName, outputStream);
@@ -232,7 +233,7 @@ public class ArchiveService {
         if (entryNames == null || entryNames.isEmpty()) {
             return;
         }
-        ReentrantLock lock = getFileLock(path);
+        Lock lock = getFileLock(path).readLock();
         lock.lock();
         try {
             switch (ArchiveUtils.detectArchiveType(path)) {
@@ -458,7 +459,7 @@ public class ArchiveService {
     }
 
     public void extractEntryToPath(Path path, String entryName, Path outputPath) throws IOException {
-        ReentrantLock lock = getFileLock(path);
+        Lock lock = getFileLock(path).writeLock();
         lock.lock();
 
         boolean hasCreatedFile = false;
