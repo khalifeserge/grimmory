@@ -437,26 +437,24 @@ export class CbxReaderComponent implements OnInit, OnDestroy {
               this.bookFileId.set(book.primaryFile?.id ?? null);
             }
 
-            // Parallelize all remaining bootstrap data
+            // Parallelize critical bootstrap data without blocking first-page render on page dimensions
             return forkJoin([
               this.bookService.getBookSetting(this.bookId()!, this.bookFileId()!),
               this.userService.getMyself(),
-              this.cbxReaderService.getAvailablePages(this.bookId()!, this.altBookType()),
-              this.pageDimensionService.getPageDimensions(this.bookId()!, this.altBookType())
+              this.cbxReaderService.getAvailablePages(this.bookId()!, this.altBookType())
             ]).pipe(
-              map(([bookSettings, myself, pages, dimensions]) => ({
+              map(([bookSettings, myself, pages]) => ({
                 book,
                 bookSettings,
                 myself,
-                pages,
-                dimensions
+                pages
               }))
             );
           })
         );
       })
     ).subscribe({
-      next: ({ book, bookSettings, myself, pages, dimensions }) => {
+      next: ({ book, bookSettings, myself, pages }) => {
         const userSettings = myself.userSettings;
 
         this.pageTitle.setBookPageTitle(book);
@@ -473,7 +471,8 @@ export class CbxReaderComponent implements OnInit, OnDestroy {
         }
 
         this.pages.set(pages);
-        this.pageDimensions.set(dimensions);
+        this.pageDimensions.set([]);
+        this.showWebtoonSuggestion.set(false);
         if (this.bookType() === CbxReaderComponent.TYPE_CBX) {
           const global = userSettings.perBookSetting.cbx === CbxReaderComponent.SETTING_GLOBAL;
           this.cbxSettingsUsesGlobal.set(global);
@@ -525,16 +524,6 @@ export class CbxReaderComponent implements OnInit, OnDestroy {
         this.alignCurrentPageToParity();
 
         this.readerLayoutGraceUntilMs.set(Date.now() + CbxReaderComponent.READER_LAYOUT_GRACE_MS);
-        if (this.bookType() === CbxReaderComponent.TYPE_CBX) {
-          const webtoon = this.pageDimensionService.detectWebtoon(dimensions);
-          this.showWebtoonSuggestion.set(
-            webtoon.isWebtoon &&
-            this.scrollMode() !== CbxScrollMode.LONG_STRIP &&
-            shouldOfferWebtoonHint(this.bookId()!)
-          );
-        } else {
-          this.showWebtoonSuggestion.set(false);
-        }
 
         this.updateServiceStates();
         this.updateBookmarkState();
@@ -543,6 +532,30 @@ export class CbxReaderComponent implements OnInit, OnDestroy {
 
         this.updateCurrentImageUrls();
         this.preloadAdjacentPages();
+
+        const loadedBookId = book.id;
+        this.pageDimensionService.getPageDimensions(this.bookId()!, this.altBookType())
+          .pipe(takeUntilDestroyed(this.destroyRef))
+          .subscribe({
+            next: (dimensions) => {
+              if (this.bookId() !== loadedBookId) {
+                return;
+              }
+              this.pageDimensions.set(dimensions);
+              if (this.bookType() === CbxReaderComponent.TYPE_CBX) {
+                const webtoon = this.pageDimensionService.detectWebtoon(dimensions);
+                this.showWebtoonSuggestion.set(
+                  webtoon.isWebtoon &&
+                  this.scrollMode() !== CbxScrollMode.LONG_STRIP &&
+                  shouldOfferWebtoonHint(this.bookId()!)
+                );
+              }
+              this.alignCurrentPageToParity();
+              this.updateServiceStates();
+              this.updateCurrentImageUrls();
+            },
+            error: () => {}
+          });
 
         const percentage = this.pages().length > 0 ? Math.round(((this.currentPage() + 1) / this.pages().length) * 1000) / 10 : 0;
         this.readingSessionService.startSession(this.bookId()!, "CBX", (this.currentPage() + 1).toString(), percentage);

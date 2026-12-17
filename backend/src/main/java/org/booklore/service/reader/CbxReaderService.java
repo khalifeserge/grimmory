@@ -19,6 +19,7 @@ import org.springframework.stereotype.Service;
 import javax.imageio.ImageIO;
 import javax.imageio.ImageReader;
 import javax.imageio.stream.ImageInputStream;
+import javax.imageio.stream.MemoryCacheImageInputStream;
 import java.io.ByteArrayInputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -126,26 +127,35 @@ public class CbxReaderService {
     }
 
     /**
-     * Reads image dimensions for all pages using only image headers (a few KB
-     * per page) instead of loading the full image.
+     * Reads image dimensions for all pages in a single archive pass using only
+     * image headers (a few KB per page) instead of reopening the archive per page.
      */
     private List<CbxPageDimension> readDimensionsStreaming(Path cbxPath, List<String> imageEntries) {
-        List<CbxPageDimension> dimensions = new ArrayList<>(imageEntries.size());
+        CbxPageDimension[] results = new CbxPageDimension[imageEntries.size()];
+        Map<String, List<Integer>> indicesByEntry = new HashMap<>(imageEntries.size() * 2);
         for (int i = 0; i < imageEntries.size(); i++) {
-            int pageNumber = i + 1;
-            String entryName = imageEntries.get(i);
-            try {
-                byte[] prefix = archiveService.getEntryBytesPrefix(cbxPath, entryName, DIMENSION_PREFIX_BYTES);
-                try (ImageInputStream iis = ImageIO.createImageInputStream(new ByteArrayInputStream(prefix))) {
-                    dimensions.add(readDimensionFromImageStream(iis, pageNumber));
-                    continue;
-                }
-            } catch (Exception e) {
-                log.warn("Failed to read dimensions for page {} via bounded prefix (entry: {}): {}", pageNumber, entryName, e.getMessage());
-            }
-            dimensions.add(fallbackDimension(pageNumber));
+            results[i] = fallbackDimension(i + 1);
+            indicesByEntry.computeIfAbsent(imageEntries.get(i), _ -> new ArrayList<>(1)).add(i);
         }
-        return dimensions;
+        try {
+            archiveService.forEachEntryPrefix(cbxPath, imageEntries, DIMENSION_PREFIX_BYTES, (entryName, prefix) -> {
+                List<Integer> indices = indicesByEntry.get(entryName);
+                if (indices == null) {
+                    return;
+                }
+                for (int idx : indices) {
+                    int pageNumber = idx + 1;
+                    try (ImageInputStream iis = new MemoryCacheImageInputStream(new ByteArrayInputStream(prefix))) {
+                        results[idx] = readDimensionFromImageStream(iis, pageNumber);
+                    } catch (Exception e) {
+                        log.warn("Failed to read dimensions for page {} via bounded prefix (entry: {}): {}", pageNumber, entryName, e.getMessage());
+                    }
+                }
+            });
+        } catch (IOException e) {
+            log.warn("Failed to scan page dimensions for archive {}: {}", cbxPath.getFileName(), e.getMessage());
+        }
+        return Arrays.asList(results);
     }
 
     private CbxPageDimension readDimensionFromImageStream(ImageInputStream iis, int pageNumber) throws IOException {
